@@ -1,10 +1,5 @@
 name: 진짜 고깃집 예약 알림 상태 점검
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/realmeat-reminders.yml']
-  schedule:
-    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 permissions: {}
 concurrency:

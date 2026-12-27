@@ -1,36 +1,60 @@
-name: 진짜 고깃집 예약 사전 알림
+name: 진짜 고깃집 예약 알림 상태 점검
 on:
   push:
     branches: [main]
-    paths:
-      - .github/workflows/realmeat-reminders.yml
+    paths: ['.github/workflows/realmeat-reminders.yml']
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 concurrency:
-  group: realmeat-reminder-tick
+  group: realmeat-reminder-health
   cancel-in-progress: false
 jobs:
-  reservation-tick:
+  reminder-health:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: 카카오톡 예약 알림 실행
+      - name: 예약 서버와 최근 고객 알림 처리 시각 확인
         shell: bash
         run: |
           set -euo pipefail
-          : "${ACTIONS_ID_TOKEN_REQUEST_URL:?GitHub OIDC unavailable}"
-          : "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?GitHub OIDC unavailable}"
-          AUDIENCE="realmeat-automatic-reservation-reminders"
-          OIDC_URL="${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${AUDIENCE}"
-          TOKEN="$(curl -fsS --retry 2 --max-time 20 -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${OIDC_URL}" | jq -r .value)"
-          test -n "${TOKEN}"
-          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            URL="https://realmeat.vercel.app/api/cron/bootstrap"
-          else
-            URL="https://realmeat.vercel.app/api/cron/timed"
-          fi
-          curl -fsS --retry 2 --max-time 50 -H "Authorization: Bearer ${TOKEN}" "$URL" | jq -c '{ok,date,hour,minute,registered,reminders,morning,stats,templates}'
+          base=https://realmeat.vercel.app/api
+          fetch() {
+            curl --fail --silent --show-error --retry 2 --connect-timeout 5 --max-time 18 "$1" -o "$2"
+          }
+          fetch "$base/health" health.json
+          fetch "$base/customer-reminder-policy" policy.json
+          python3 - <<'PY'
+          import json
+          from datetime import datetime, time, timedelta
+          from zoneinfo import ZoneInfo
+
+          with open("health.json") as f:
+              health = json.load(f)
+          if health.get("ok") is not True or health.get("acceptsBookings") is not True:
+              raise SystemExit("예약 서버가 접수 가능 상태가 아닙니다.")
+
+          with open("policy.json") as f:
+              policy = json.load(f)
+          if policy.get("enabled") is not True or policy.get("ok") is not True:
+              raise SystemExit("고객 예약 알림 정책을 확인해 주세요.")
+          now = datetime.now(ZoneInfo(policy["timezone"]))
+          due = datetime.combine(now.date(), time.fromisoformat(policy["time"]), tzinfo=now.tzinfo)
+          if now < due + timedelta(minutes=policy["catchupMinutes"]):
+              due -= timedelta(days=1)
+          closed = set(policy["closedWeekdays"])
+          for _ in range(7):
+              if due.isoweekday() % 7 not in closed:
+                  break
+              due -= timedelta(days=1)
+          else:
+              raise SystemExit("알림 운영 요일이 없습니다.")
+          run = policy.get("lastRun") or {}
+          if run.get("ok") is not True or run.get("failed") != 0:
+              raise SystemExit("최근 고객 알림 처리 결과를 확인해 주세요.")
+          completed = datetime.fromisoformat(run["at"].replace("Z", "+00:00"))
+          if not (due <= completed <= now + timedelta(minutes=1)) or run.get("day", "") < due.date().isoformat():
+              raise SystemExit(f"최근 알림 점검 기록 지연: {run.get('at')}, 기준 {due.isoformat()}")
+          print(f"예약 접수 가능 / 고객 알림 점검 {completed.astimezone(now.tzinfo):%Y-%m-%d %H:%M:%S %Z} / 발송 {run.get('sent')}건")
+          PY
